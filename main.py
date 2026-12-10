@@ -3,11 +3,13 @@ YouTube 360p Downloader API (yt-dlp + Flask)
 
 - Always downloads 360p (format 18 = 360p MP4 with audio, no ffmpeg needed).
 - No cookies are used.
+- Tries several YouTube player clients one by one, because datacenter IPs
+  (Railway, Vercel, etc.) are often blocked on the default client.
 - Endpoints:
     GET  /                      -> health check
     POST /video_info            -> {"url": "..."}  video details
     POST /download              -> {"url": "..."}  downloads 360p mp4
-    POST /download/<resolution> -> same as /download (resolution is ignored, kept for old clients)
+    POST /download/<resolution> -> same as /download (resolution is ignored)
 """
 
 import os
@@ -29,25 +31,63 @@ YOUTUBE_RE = re.compile(
 # 18 = 360p mp4 (video+audio in one file). Fallbacks stay at <=360p.
 FORMAT_360P = "18/best[height<=360][ext=mp4]/best[height<=360]/worst"
 
+# Player clients to try in order (no cookies needed for these).
+CLIENT_ORDER = [
+    ["android_vr"],
+    ["tv"],
+    ["mweb"],
+    ["web_safari"],
+    ["ios"],
+    ["web_embedded"],
+    None,  # yt-dlp default
+]
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 QJS_PATH = os.path.join(BASE_DIR, "qjs")
 
 
-def base_opts():
+def base_opts(clients=None):
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "format": FORMAT_360P,
+        "socket_timeout": 20,
+        "retries": 2,
     }
-    # Use the bundled QuickJS runtime if present (helps yt-dlp solve YouTube JS challenges)
-    if os.path.isfile(QJS_PATH):
+    if clients:
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
+    # Use the bundled QuickJS runtime if present (Linux only)
+    if os.path.isfile(QJS_PATH) and os.name != "nt":
         try:
             os.chmod(QJS_PATH, 0o755)
         except OSError:
             pass
         opts["js_runtimes"] = {"quickjs": {"path": QJS_PATH}}
     return opts
+
+
+def extract_with_fallback(url, download=False, outtmpl=None):
+    """Try each player client until one works. Returns (info, file_path, used_client)."""
+    last_err = None
+    for clients in CLIENT_ORDER:
+        opts = base_opts(clients)
+        if download:
+            opts["outtmpl"] = outtmpl
+        else:
+            opts["skip_download"] = True
+            opts["ignore_no_formats_error"] = True
+        try:
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=download)
+                path = ydl.prepare_filename(info) if download else None
+            if download and (not path or not os.path.exists(path)):
+                raise DownloadError("File was not created")
+            return info, path, (clients[0] if clients else "default")
+        except DownloadError as e:
+            last_err = e
+            continue
+    raise last_err or DownloadError("All clients failed")
 
 
 def get_url():
@@ -71,8 +111,7 @@ def video_info():
     if err:
         return err
     try:
-        with YoutubeDL({**base_opts(), "skip_download": True}) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info, _, client = extract_with_fallback(url, download=False)
         return jsonify(
             {
                 "title": info.get("title"),
@@ -83,6 +122,7 @@ def video_info():
                 "publish_date": info.get("upload_date"),
                 "thumbnail": info.get("thumbnail"),
                 "quality": "360p",
+                "client_used": client,
             }
         )
     except DownloadError as e:
@@ -93,7 +133,6 @@ def video_info():
 
 @app.route("/available_resolutions", methods=["POST"])
 def available_resolutions():
-    # Only 360p is supported by this service.
     _, err = get_url()
     if err:
         return err
@@ -115,17 +154,9 @@ def download(resolution=None):
         return response
 
     try:
-        opts = {
-            **base_opts(),
-            "outtmpl": os.path.join(tmp_dir, "%(id)s.%(ext)s"),
-        }
-        with YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            file_path = ydl.prepare_filename(info)
-
-        if not os.path.exists(file_path):
-            return jsonify({"error": "Download failed"}), 500
-
+        info, file_path, _ = extract_with_fallback(
+            url, download=True, outtmpl=os.path.join(tmp_dir, "%(id)s.%(ext)s")
+        )
         safe_title = re.sub(r'[\\/*?:"<>|]', "", info.get("title") or "video").strip() or "video"
         ext = os.path.splitext(file_path)[1] or ".mp4"
         return send_file(
