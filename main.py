@@ -54,6 +54,8 @@ def base_opts(clients=None):
         "format": FORMAT_360P,
         "socket_timeout": 20,
         "retries": 2,
+        # Chunked (Range) download avoids many 403 errors from googlevideo
+        "http_chunk_size": 10 * 1024 * 1024,
     }
     if clients:
         opts["extractor_args"] = {"youtube": {"player_client": clients}}
@@ -69,10 +71,17 @@ def base_opts(clients=None):
 
 def extract_with_fallback(url, download=False, outtmpl=None):
     """Try each player client until one works. Returns (info, file_path, used_client)."""
-    last_err = None
+    errors = []
     for clients in CLIENT_ORDER:
+        name = clients[0] if clients else "default"
         opts = base_opts(clients)
         if download:
+            # clean leftovers from a previous failed attempt
+            for f in os.listdir(os.path.dirname(outtmpl)):
+                try:
+                    os.remove(os.path.join(os.path.dirname(outtmpl), f))
+                except OSError:
+                    pass
             opts["outtmpl"] = outtmpl
         else:
             opts["skip_download"] = True
@@ -83,11 +92,11 @@ def extract_with_fallback(url, download=False, outtmpl=None):
                 path = ydl.prepare_filename(info) if download else None
             if download and (not path or not os.path.exists(path)):
                 raise DownloadError("File was not created")
-            return info, path, (clients[0] if clients else "default")
+            return info, path, name
         except DownloadError as e:
-            last_err = e
+            errors.append(f"[{name}] {str(e)[:150]}")
             continue
-    raise last_err or DownloadError("All clients failed")
+    raise DownloadError(" | ".join(errors) or "All clients failed")
 
 
 def get_url():
