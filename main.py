@@ -5,6 +5,7 @@ YouTube 360p search and download API (yt-dlp + Flask).
     GET /api/direct?q=<YouTube link or id>       header: X-API-Key
     GET /dl/<id>/<token>/<name>.mp4              signed link, valid 6 hours
                                                  add ?play=1 to play online
+                                                 add ?size=240 for 320x240 phones
 
 Railway variables:
     API_KEY      required. A long random secret. Keep it on your server only.
@@ -17,6 +18,7 @@ import hmac
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -131,15 +133,15 @@ def entry(e):
     # Old phones handle plain English file names best.
     slug = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_")[:30] or vid
     too_long = seconds > MAX_MINUTES * 60
+    link = None if too_long else f"{request.url_root}dl/{vid}/{make_token(vid)}/{slug}.mp4"
     return {
         "id": vid,
         "title": title,
         "channel": e.get("channel") or e.get("uploader") or "",
         "duration": seconds,
         "thumbnail": f"https://i.ytimg.com/vi/{vid}/default.jpg",
-        "download_url": None
-        if too_long
-        else f"{request.url_root}dl/{vid}/{make_token(vid)}/{slug}.mp4",
+        "download_url": link,
+        "download_240_url": link + "?size=240" if link else None,
     }
 
 
@@ -177,6 +179,42 @@ def check_allowed(info, *, incomplete=False):
 
 _video_locks = defaultdict(threading.Lock)
 _slots = threading.Semaphore(2)  # at most 2 downloads from YouTube at once
+
+
+_convert_slot = threading.Semaphore(1)  # converting uses a lot of CPU
+
+
+def small_video(vid):
+    """A copy that fits a 240x320 button phone (320x240 when held sideways)."""
+    final = os.path.join(CACHE_DIR, f"{vid}_240.mp4")
+    if os.path.exists(final):
+        return final
+    source = fetch_video(vid)
+    with _video_locks[f"{vid}_240"]:
+        if os.path.exists(final):
+            return final
+        work = tempfile.mkdtemp(prefix="ytsmall_")
+        out = os.path.join(work, "small.mp4")
+        # MPEG-4 Simple Profile + AAC is what cheap phones are most likely to play.
+        command = [
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", source,
+            "-vf", "scale=320:240:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                   "pad=320:240:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            "-r", "20", "-c:v", "mpeg4", "-b:v", "300k", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
+            "-movflags", "+faststart", "-threads", "2", out,
+        ]
+        try:
+            with _convert_slot:
+                subprocess.run(command, check=True, capture_output=True, timeout=900)
+            shutil.move(out, final)
+        except (OSError, subprocess.SubprocessError) as e:
+            app.logger.error("convert failed for %s: %s", vid, getattr(e, "stderr", e))
+            raise DownloadError("Video choto kora gelo na.")
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        clean_cache(keep=final)
+        return final
 
 
 def clean_cache(keep=None):
@@ -320,7 +358,8 @@ def download(vid, token, name):
     if not VIDEO_ID_RE.match(vid) or not token_ok(vid, token):
         return fail("Link ta purono. Abar search koren.", 403)
     try:
-        path = fetch_video(vid)
+        small = request.args.get("size") == "240"
+        path = small_video(vid) if small else fetch_video(vid)
     except Refused as e:
         return fail(str(e), 400)
     except DownloadError as e:
@@ -330,7 +369,7 @@ def download(vid, token, name):
         path,
         mimetype="video/mp4",
         as_attachment=request.args.get("play") != "1",
-        download_name=f"{name}.mp4",
+        download_name=f"{name}_240.mp4" if small else f"{name}.mp4",
         conditional=True,
     )
 
