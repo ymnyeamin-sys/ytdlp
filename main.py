@@ -5,7 +5,8 @@ YouTube 360p search and download API (yt-dlp + Flask).
     GET /api/direct?q=<YouTube link or id>       header: X-API-Key
     GET /dl/<id>/<token>/<name>.mp4              signed link, valid 6 hours
                                                  add ?play=1 to play online
-                                                 add ?size=240 for 320x240 phones
+                                                 add ?size=240 (240x320) or ?size=360 (360x480),
+                                                 full screen; &upright=1 to not rotate
 
 Railway variables:
     API_KEY      required. A long random secret. Keep it on your server only.
@@ -169,6 +170,7 @@ def entry(e):
         "thumbnail": f"https://i.ytimg.com/vi/{vid}/default.jpg",
         "download_url": link,
         "download_240_url": link + "?size=240" if link else None,
+        "download_480_url": link + "?size=360" if link else None,
     }
 
 
@@ -211,23 +213,37 @@ _slots = threading.Semaphore(2)  # at most 2 downloads from YouTube at once
 _convert_slot = threading.Semaphore(1)  # converting uses a lot of CPU
 
 
-def small_video(vid):
-    """A copy that fits a 240x320 button phone (320x240 when held sideways)."""
-    final = os.path.join(CACHE_DIR, f"{vid}_240.mp4")
+# size -> (long side, short side, video bitrate)
+SIZES = {"240": (320, 240, "350k"), "360": (480, 360, "700k")}
+
+
+def full_screen_video(vid, size, upright):
+    """A 240x320 or 360x480 copy with no black bars.
+
+    Normally the picture is turned sideways (hold the phone sideways), which
+    stretches it only a little. With upright=True it is stretched to fill the
+    screen while the phone is held normally, so people look tall and thin.
+    """
+    long_side, short_side, bitrate = SIZES[size]
+    name = f"{vid}_{size}{'u' if upright else ''}"
+    final = os.path.join(CACHE_DIR, f"{name}.mp4")
     if os.path.exists(final):
         return final
     source = fetch_video(vid)
-    with _video_locks[f"{vid}_240"]:
+    with _video_locks[name]:
         if os.path.exists(final):
             return final
         work = tempfile.mkdtemp(prefix="ytsmall_")
         out = os.path.join(work, "small.mp4")
+        if upright:
+            picture = f"scale={short_side}:{long_side},setsar=1"
+        else:
+            picture = f"scale={long_side}:{short_side},transpose=1,setsar=1"
         # MPEG-4 Simple Profile + AAC is what cheap phones are most likely to play.
         command = [
             "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", source,
-            "-vf", "scale=320:240:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                   "pad=320:240:(ow-iw)/2:(oh-ih)/2,setsar=1",
-            "-r", "20", "-c:v", "mpeg4", "-b:v", "300k", "-pix_fmt", "yuv420p",
+            "-vf", picture,
+            "-r", "20", "-c:v", "mpeg4", "-b:v", bitrate, "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
             "-movflags", "+faststart", "-threads", "2", out,
         ]
@@ -385,8 +401,12 @@ def download(vid, token, name):
     if not VIDEO_ID_RE.match(vid) or not token_ok(vid, token):
         return fail("Link ta purono. Abar search koren.", 403)
     try:
-        small = request.args.get("size") == "240"
-        path = small_video(vid) if small else fetch_video(vid)
+        size = request.args.get("size")
+        if size in SIZES:
+            path = full_screen_video(vid, size, request.args.get("upright") == "1")
+        else:
+            size = None
+            path = fetch_video(vid)
     except Refused as e:
         return fail(str(e), 400)
     except DownloadError as e:
@@ -396,7 +416,7 @@ def download(vid, token, name):
         path,
         mimetype="video/mp4",
         as_attachment=request.args.get("play") != "1",
-        download_name=f"{name}_240.mp4" if small else f"{name}.mp4",
+        download_name=f"{name}_{size}.mp4" if size else f"{name}.mp4",
         conditional=True,
     )
 
