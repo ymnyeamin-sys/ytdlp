@@ -1,5 +1,3 @@
 Flask
-flask-cors
-waitress
+gunicorn
 yt-dlp[default]
-yt-dlp-ejs
