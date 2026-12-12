@@ -1,185 +1,294 @@
 """
-YouTube 360p Downloader API (yt-dlp + Flask)
+YouTube 360p search and download API (yt-dlp + Flask).
 
-- Always downloads 360p (format 18 = 360p MP4 with audio, no ffmpeg needed).
-- No cookies are used.
-- Tries several YouTube player clients one by one, because datacenter IPs
-  (Railway, Vercel, etc.) are often blocked on the default client.
-- Endpoints:
-    GET  /                      -> health check
-    POST /video_info            -> {"url": "..."}  video details
-    POST /download              -> {"url": "..."}  downloads 360p mp4
-    POST /download/<resolution> -> same as /download (resolution is ignored)
+    GET /api/search?q=<words or YouTube link>    header: X-API-Key
+    GET /dl/<id>/<token>/<name>.mp4              signed link, valid 6 hours
+
+Railway variables:
+    API_KEY      required. A long random secret. Keep it on your server only.
+    MAX_MINUTES  optional. Longest video allowed (default 60).
+    MAX_PER_HOUR optional. New videos downloaded per hour, all users (default 30).
 """
 
+import hashlib
+import hmac
 import os
 import re
 import shutil
 import tempfile
+import threading
+import time
+from collections import defaultdict, deque
+from urllib.parse import parse_qs, urlparse
 
-from flask import Flask, jsonify, request, send_file, after_this_request
+from flask import Flask, jsonify, request, send_file
+from werkzeug.middleware.proxy_fix import ProxyFix
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 app = Flask(__name__)
+# Railway terminates HTTPS in front of us; this keeps download links https.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
+app.json.ensure_ascii = False
 
-YOUTUBE_RE = re.compile(
-    r"^(https?://)?(www\.|m\.|music\.)?"
-    r"(youtube\.com/(watch\?v=|shorts/|live/|embed/)|youtu\.be/)[\w\-]{11}"
-)
+API_KEY = os.environ.get("API_KEY", "").strip()
+MAX_MINUTES = int(os.environ.get("MAX_MINUTES", "60"))
+MAX_PER_HOUR = int(os.environ.get("MAX_PER_HOUR", "30"))
+
+CACHE_DIR = os.path.join(tempfile.gettempdir(), "ytcache")
+CACHE_SECONDS = 2 * 60 * 60
+CACHE_BYTES = 800 * 1024 * 1024
+LINK_SECONDS = 6 * 60 * 60
 
 # 18 = 360p mp4 (video+audio in one file). Fallbacks stay at <=360p.
 FORMAT_360P = "18/best[height<=360][ext=mp4]/best[height<=360]/worst"
 
-# Player clients to try in order (no cookies needed for these).
-CLIENT_ORDER = [
-    ["android_vr"],
-    ["tv"],
-    ["mweb"],
-    ["web_safari"],
-    ["ios"],
-    ["web_embedded"],
-    None,  # yt-dlp default
-]
+# Player clients to try in order (no cookies needed).
+CLIENT_ORDER = [["android_vr"], ["tv"], ["mweb"], ["web_safari"], ["ios"], ["web_embedded"], None]
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-QJS_PATH = os.path.join(BASE_DIR, "qjs")
+VIDEO_ID_RE = re.compile(r"^[\w\-]{11}$", re.ASCII)
 
 
-def base_opts(clients=None):
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "format": FORMAT_360P,
-        "socket_timeout": 20,
-        "retries": 2,
-        # Chunked (Range) download avoids many 403 errors from googlevideo
-        "http_chunk_size": 10 * 1024 * 1024,
-    }
-    if clients:
-        opts["extractor_args"] = {"youtube": {"player_client": clients}}
-    # Use the bundled QuickJS runtime if present (Linux only)
-    if os.path.isfile(QJS_PATH) and os.name != "nt":
-        try:
-            os.chmod(QJS_PATH, 0o755)
-        except OSError:
-            pass
-        opts["js_runtimes"] = {"quickjs": {"path": QJS_PATH}}
-    return opts
+class Refused(Exception):
+    """A video we will not download (too long, or live)."""
 
 
-def extract_with_fallback(url, download=False, outtmpl=None):
-    """Try each player client until one works. Returns (info, file_path, used_client)."""
-    errors = []
-    for clients in CLIENT_ORDER:
-        name = clients[0] if clients else "default"
-        opts = base_opts(clients)
-        if download:
-            # clean leftovers from a previous failed attempt
-            for f in os.listdir(os.path.dirname(outtmpl)):
-                try:
-                    os.remove(os.path.join(os.path.dirname(outtmpl), f))
-                except OSError:
-                    pass
-            opts["outtmpl"] = outtmpl
+# ---------------------------------------------------------------- limits
+
+_hits = defaultdict(deque)
+_hits_lock = threading.Lock()
+
+
+def recent(name, seconds):
+    with _hits_lock:
+        q = _hits[name]
+        while q and q[0] < time.time() - seconds:
+            q.popleft()
+        return len(q)
+
+
+def record(name):
+    with _hits_lock:
+        _hits[name].append(time.time())
+
+
+# ---------------------------------------------------------------- keys
+
+def sign(text):
+    return hmac.new(API_KEY.encode(), text.encode(), hashlib.sha256).hexdigest()[:24]
+
+
+def same(a, b):
+    return hmac.compare_digest(a.encode(), b.encode())
+
+
+def make_token(vid):
+    # The download link carries its own permission, so the phone can use it
+    # directly without ever seeing the API key.
+    expires = int(time.time()) + LINK_SECONDS
+    return f"{expires}-{sign(f'{vid}:{expires}')}"
+
+
+def token_ok(vid, token):
+    expires, _, signature = token.partition("-")
+    if not API_KEY or not expires.isdigit() or int(expires) < time.time():
+        return False
+    return same(signature, sign(f"{vid}:{expires}"))
+
+
+# ---------------------------------------------------------------- YouTube
+
+def video_id(text):
+    """Return the video id if text is a YouTube link, else None."""
+    text = text.strip()
+    if not re.match(r"^https?://", text, re.I):
+        text = "https://" + text
+    try:
+        u = urlparse(text)
+        host = (u.hostname or "").lower()
+    except ValueError:
+        return None
+    host = re.sub(r"^(www|m|music)\.", "", host)
+    vid = ""
+    if host == "youtu.be":
+        vid = u.path.strip("/").split("/")[0]
+    elif host == "youtube.com":
+        if u.path == "/watch":
+            vid = parse_qs(u.query).get("v", [""])[0]
         else:
-            opts["skip_download"] = True
-            opts["ignore_no_formats_error"] = True
+            parts = u.path.strip("/").split("/")
+            if len(parts) > 1 and parts[0] in ("shorts", "live", "embed"):
+                vid = parts[1]
+    return vid if VIDEO_ID_RE.match(vid) else None
+
+
+def entry(e):
+    seconds = int(e.get("duration") or 0)
+    vid = e["id"]
+    title = e.get("title") or vid
+    # Old phones handle plain English file names best.
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_")[:30] or vid
+    too_long = seconds > MAX_MINUTES * 60
+    return {
+        "id": vid,
+        "title": title,
+        "channel": e.get("channel") or e.get("uploader") or "",
+        "duration": seconds,
+        "thumbnail": f"https://i.ytimg.com/vi/{vid}/default.jpg",
+        "download_url": None
+        if too_long
+        else f"{request.url_root}dl/{vid}/{make_token(vid)}/{slug}.mp4",
+    }
+
+
+def search(query):
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 20}
+    with YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"ytsearch10:{query}", download=False)
+    return [entry(e) for e in info.get("entries") or [] if VIDEO_ID_RE.match(e.get("id") or "")]
+
+
+def lookup(vid):
+    """Details of one video, for when the query is a YouTube link."""
+    for clients in CLIENT_ORDER:
+        opts = {"quiet": True, "no_warnings": True, "socket_timeout": 20,
+                "ignore_no_formats_error": True}
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
         try:
             with YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=download)
-                path = ydl.prepare_filename(info) if download else None
-            if download and (not path or not os.path.exists(path)):
-                raise DownloadError("File was not created")
-            return info, path, name
-        except DownloadError as e:
-            errors.append(f"[{name}] {str(e)[:150]}")
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}",
+                                        download=False, process=False)
+            return [entry({**info, "id": vid})]
+        except DownloadError:
             continue
-    raise DownloadError(" | ".join(errors) or "All clients failed")
+    raise DownloadError("Video paoa gelo na.")
 
 
-def get_url():
-    data = request.get_json(silent=True) or {}
-    url = (data.get("url") or "").strip()
-    if not url:
-        return None, (jsonify({"error": "'url' is required"}), 400)
-    if not YOUTUBE_RE.match(url):
-        return None, (jsonify({"error": "Invalid YouTube URL"}), 400)
-    return url, None
+def check_allowed(info, *, incomplete=False):
+    if info.get("is_live"):
+        raise Refused("Live video download kora jay na.")
+    if (info.get("duration") or 0) > MAX_MINUTES * 60:
+        raise Refused(f"Video ta {MAX_MINUTES} minute er cheye boro.")
+    return None
 
 
-@app.route("/", methods=["GET"])
-def home():
+_video_locks = defaultdict(threading.Lock)
+_slots = threading.Semaphore(2)  # at most 2 downloads from YouTube at once
+
+
+def clean_cache(keep=None):
+    files = []
+    for name in os.listdir(CACHE_DIR):
+        path = os.path.join(CACHE_DIR, name)
+        if os.path.isfile(path):
+            st = os.stat(path)
+            files.append((st.st_mtime, st.st_size, path))
+    total = sum(f[1] for f in files)
+    for mtime, size, path in sorted(files):
+        if path != keep and (mtime < time.time() - CACHE_SECONDS or total > CACHE_BYTES):
+            try:
+                os.remove(path)
+                total -= size
+            except OSError:
+                pass
+
+
+def fetch_video(vid):
+    """Download the 360p file into the cache (once) and return its path."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    final = os.path.join(CACHE_DIR, f"{vid}.mp4")
+    with _video_locks[vid]:
+        if os.path.exists(final):
+            return final
+        if recent("downloads", 3600) >= MAX_PER_HOUR:
+            raise Refused("Onek download hoyeche. 1 ghonta pore abar try koren.")
+        record("downloads")
+        errors = []
+        with _slots:
+            clean_cache()
+            for clients in CLIENT_ORDER:
+                work = tempfile.mkdtemp(prefix="ytdl_")
+                opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "noplaylist": True,
+                    "format": FORMAT_360P,
+                    "socket_timeout": 20,
+                    "retries": 2,
+                    "http_chunk_size": 10 * 1024 * 1024,
+                    "match_filter": check_allowed,
+                    "outtmpl": os.path.join(work, "%(id)s.%(ext)s"),
+                }
+                if clients:
+                    opts["extractor_args"] = {"youtube": {"player_client": clients}}
+                try:
+                    with YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=True)
+                        path = ydl.prepare_filename(info)
+                    if not os.path.exists(path):
+                        raise DownloadError("File was not created")
+                    shutil.move(path, final)
+                    os.utime(final)
+                    clean_cache(keep=final)
+                    return final
+                except DownloadError as e:
+                    errors.append(str(e)[:150])
+                finally:
+                    shutil.rmtree(work, ignore_errors=True)
+        app.logger.error("download failed for %s: %s", vid, errors)
+        raise DownloadError("YouTube theke video ana gelo na.")
+
+
+# ---------------------------------------------------------------- routes
+
+def fail(message, status):
+    return jsonify({"error": message}), status
+
+
+@app.route("/")
+@app.route("/health")
+def health():
     return jsonify({"status": "ok", "quality": "360p"})
 
 
-@app.route("/video_info", methods=["POST"])
-def video_info():
-    url, err = get_url()
-    if err:
-        return err
+@app.route("/api/search")
+def api_search():
+    if not API_KEY:
+        return fail("Railway te API_KEY variable set koren.", 503)
+    if not same(request.headers.get("X-API-Key", ""), API_KEY):
+        return fail("Vul API key", 401)
+    q = request.args.get("q", "").strip()[:200]
+    if not q:
+        return fail("'q' dorkar", 400)
+    vid = video_id(q)
     try:
-        info, _, client = extract_with_fallback(url, download=False)
-        return jsonify(
-            {
-                "title": info.get("title"),
-                "author": info.get("uploader"),
-                "length": info.get("duration"),
-                "views": info.get("view_count"),
-                "description": info.get("description"),
-                "publish_date": info.get("upload_date"),
-                "thumbnail": info.get("thumbnail"),
-                "quality": "360p",
-                "client_used": client,
-            }
-        )
-    except DownloadError as e:
-        return jsonify({"error": str(e)}), 400
-    except Exception as e:  # noqa: BLE001
-        return jsonify({"error": str(e)}), 500
+        results = lookup(vid) if vid else search(q)
+    except DownloadError:
+        app.logger.exception("search failed")
+        return fail("Search kaj korlo na. Abar try koren.", 502)
+    return jsonify({"results": results})
 
 
-@app.route("/available_resolutions", methods=["POST"])
-def available_resolutions():
-    _, err = get_url()
-    if err:
-        return err
-    return jsonify({"resolutions": ["360p"]})
-
-
-@app.route("/download", methods=["POST"])
-@app.route("/download/<resolution>", methods=["POST"])
-def download(resolution=None):
-    url, err = get_url()
-    if err:
-        return err
-
-    tmp_dir = tempfile.mkdtemp(prefix="ytdl_")
-
-    @after_this_request
-    def cleanup(response):
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        return response
-
+@app.route("/dl/<vid>/<token>/<name>.mp4")
+def download(vid, token, name):
+    if not VIDEO_ID_RE.match(vid) or not token_ok(vid, token):
+        return fail("Link ta purono. Abar search koren.", 403)
     try:
-        info, file_path, _ = extract_with_fallback(
-            url, download=True, outtmpl=os.path.join(tmp_dir, "%(id)s.%(ext)s")
-        )
-        safe_title = re.sub(r'[\\/*?:"<>|]', "", info.get("title") or "video").strip() or "video"
-        ext = os.path.splitext(file_path)[1] or ".mp4"
-        return send_file(
-            file_path,
-            as_attachment=True,
-            download_name=f"{safe_title} (360p){ext}",
-        )
+        path = fetch_video(vid)
+    except Refused as e:
+        return fail(str(e), 400)
     except DownloadError as e:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        return jsonify({"error": str(e)}), 400
-    except Exception as e:  # noqa: BLE001
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        return jsonify({"error": str(e)}), 500
+        return fail(str(e), 502)
+    # conditional=True lets the phone resume a broken download.
+    return send_file(
+        path,
+        mimetype="video/mp4",
+        as_attachment=True,
+        download_name=f"{name}.mp4",
+        conditional=True,
+    )
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
