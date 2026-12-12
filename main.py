@@ -5,8 +5,8 @@ YouTube 360p search and download API (yt-dlp + Flask).
     GET /api/direct?q=<YouTube link or id>       header: X-API-Key
     GET /dl/<id>/<token>/<name>.mp4              signed link, valid 6 hours
                                                  add ?play=1 to play online
-                                                 add ?size=240 (240x320) or ?size=360 (360x480),
-                                                 full screen; &upright=1 to not rotate
+                                                 add ?size=240 (320x240) or ?size=360 (480x360),
+                                                 stretched to fill
 
 Railway variables:
     API_KEY      required. A long random secret. Keep it on your server only.
@@ -213,19 +213,14 @@ _slots = threading.Semaphore(2)  # at most 2 downloads from YouTube at once
 _convert_slot = threading.Semaphore(1)  # converting uses a lot of CPU
 
 
-# size -> (long side, short side, video bitrate)
+# size -> (width, height, video bitrate)
 SIZES = {"240": (320, 240, "350k"), "360": (480, 360, "700k")}
 
 
-def full_screen_video(vid, size, upright):
-    """A 240x320 or 360x480 copy with no black bars.
-
-    Normally the picture is turned sideways (hold the phone sideways), which
-    stretches it only a little. With upright=True it is stretched to fill the
-    screen while the phone is held normally, so people look tall and thin.
-    """
-    long_side, short_side, bitrate = SIZES[size]
-    name = f"{vid}_{size}{'u' if upright else ''}"
+def full_screen_video(vid, size):
+    """A 320x240 or 480x360 copy, stretched to fill with no black bars."""
+    width, height, bitrate = SIZES[size]
+    name = f"{vid}_{size}"
     final = os.path.join(CACHE_DIR, f"{name}.mp4")
     if os.path.exists(final):
         return final
@@ -235,14 +230,10 @@ def full_screen_video(vid, size, upright):
             return final
         work = tempfile.mkdtemp(prefix="ytsmall_")
         out = os.path.join(work, "small.mp4")
-        if upright:
-            picture = f"scale={short_side}:{long_side},setsar=1"
-        else:
-            picture = f"scale={long_side}:{short_side},transpose=1,setsar=1"
         # MPEG-4 Simple Profile + AAC is what cheap phones are most likely to play.
         command = [
             "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", source,
-            "-vf", picture,
+            "-vf", f"scale={width}:{height},setsar=1",
             "-r", "20", "-c:v", "mpeg4", "-b:v", bitrate, "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
             "-movflags", "+faststart", "-threads", "2", out,
@@ -403,7 +394,7 @@ def download(vid, token, name):
     try:
         size = request.args.get("size")
         if size in SIZES:
-            path = full_screen_video(vid, size, request.args.get("upright") == "1")
+            path = full_screen_video(vid, size)
         else:
             size = None
             path = fetch_video(vid)
