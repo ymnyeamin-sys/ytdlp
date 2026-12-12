@@ -9,10 +9,14 @@ YouTube 360p search and download API (yt-dlp + Flask).
 
 Railway variables:
     API_KEY      required. A long random secret. Keep it on your server only.
+    YT_COOKIES_B64 optional. base64 of a cookies.txt from a SPARE Google account.
+    YT_PROXY     optional. Proxy used to reach YouTube.
     MAX_MINUTES  optional. Longest video allowed (default 60).
     MAX_PER_HOUR optional. New videos downloaded per hour, all users (default 30).
 """
 
+import base64
+import contextlib
 import hashlib
 import hmac
 import os
@@ -38,6 +42,10 @@ app.json.ensure_ascii = False
 API_KEY = os.environ.get("API_KEY", "").strip()
 MAX_MINUTES = int(os.environ.get("MAX_MINUTES", "60"))
 MAX_PER_HOUR = int(os.environ.get("MAX_PER_HOUR", "30"))
+
+# Secrets for YouTube's "confirm you're not a bot" block. Set them in Railway only.
+YT_COOKIES = base64.b64decode(os.environ.get("YT_COOKIES_B64", "").strip())
+YT_PROXY = os.environ.get("YT_PROXY", "").strip()
 
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "ytcache")
 CACHE_SECONDS = 2 * 60 * 60
@@ -126,6 +134,25 @@ def video_id(text):
     return vid if VIDEO_ID_RE.match(vid) else None
 
 
+@contextlib.contextmanager
+def youtube(opts):
+    """YoutubeDL with the optional proxy and cookies added."""
+    opts = dict(opts)
+    if YT_PROXY:
+        opts["proxy"] = YT_PROXY
+    if not YT_COOKIES:
+        with YoutubeDL(opts) as ydl:
+            yield ydl
+        return
+    # yt-dlp writes back to the cookie file, so each call gets its own copy.
+    with tempfile.TemporaryDirectory() as folder:
+        opts["cookiefile"] = os.path.join(folder, "cookies.txt")
+        with open(opts["cookiefile"], "wb") as f:
+            f.write(YT_COOKIES)
+        with YoutubeDL(opts) as ydl:
+            yield ydl
+
+
 def entry(e):
     seconds = int(e.get("duration") or 0)
     vid = e["id"]
@@ -147,7 +174,7 @@ def entry(e):
 
 def search(query):
     opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 20}
-    with YoutubeDL(opts) as ydl:
+    with youtube(opts) as ydl:
         info = ydl.extract_info(f"ytsearch10:{query}", download=False)
     return [entry(e) for e in info.get("entries") or [] if VIDEO_ID_RE.match(e.get("id") or "")]
 
@@ -160,7 +187,7 @@ def lookup(vid):
         if clients:
             opts["extractor_args"] = {"youtube": {"player_client": clients}}
         try:
-            with YoutubeDL(opts) as ydl:
+            with youtube(opts) as ydl:
                 info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}",
                                         download=False, process=False)
             return [entry({**info, "id": vid})]
@@ -263,7 +290,7 @@ def fetch_video(vid):
                 if clients:
                     opts["extractor_args"] = {"youtube": {"player_client": clients}}
                 try:
-                    with YoutubeDL(opts) as ydl:
+                    with youtube(opts) as ydl:
                         info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=True)
                         path = ydl.prepare_filename(info)
                     if not os.path.exists(path):
@@ -318,7 +345,7 @@ def direct_url(vid):
         if clients:
             opts["extractor_args"] = {"youtube": {"player_client": clients}}
         try:
-            with YoutubeDL(opts) as ydl:
+            with youtube(opts) as ydl:
                 info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
         except DownloadError as e:
             app.logger.warning("direct url failed for %s: %s", vid, str(e)[:300])
