@@ -2,7 +2,9 @@
 YouTube 360p search and download API (yt-dlp + Flask).
 
     GET /api/search?q=<words or YouTube link>    header: X-API-Key
+    GET /api/direct?q=<YouTube link or id>       header: X-API-Key
     GET /dl/<id>/<token>/<name>.mp4              signed link, valid 6 hours
+                                                 add ?play=1 to play online
 
 Railway variables:
     API_KEY      required. A long random secret. Keep it on your server only.
@@ -270,6 +272,49 @@ def api_search():
     return jsonify({"results": results})
 
 
+def direct_url(vid):
+    """YouTube's own 360p file address (one file with video and audio)."""
+    for clients in CLIENT_ORDER:
+        opts = {"quiet": True, "no_warnings": True, "socket_timeout": 20,
+                "format": "18/best[height<=360][protocol^=http][vcodec!=none][acodec!=none]"}
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+        except DownloadError as e:
+            app.logger.warning("direct url failed for %s: %s", vid, str(e)[:300])
+            continue
+        check_allowed(info)
+        if info.get("url"):
+            return info
+    raise DownloadError("Direct link paoa gelo na.")
+
+
+@app.route("/api/direct")
+def api_direct():
+    if not API_KEY:
+        return fail("Railway te API_KEY variable set koren.", 503)
+    if not same(request.headers.get("X-API-Key", ""), API_KEY):
+        return fail("Vul API key", 401)
+    q = request.args.get("q", "").strip()
+    vid = q if VIDEO_ID_RE.match(q) else video_id(q)
+    if not vid:
+        return fail("YouTube link ba video id din", 400)
+    try:
+        info = direct_url(vid)
+    except Refused as e:
+        return fail(str(e), 400)
+    except DownloadError as e:
+        return fail(str(e), 502)
+    item = entry({**info, "id": vid})
+    # direct_url is YouTube's own link. It is usually tied to this server's
+    # IP address, so play_url / download_url are the reliable ones.
+    item["direct_url"] = info["url"]
+    item["play_url"] = item["download_url"] + "?play=1" if item["download_url"] else None
+    return jsonify(item)
+
+
 @app.route("/dl/<vid>/<token>/<name>.mp4")
 def download(vid, token, name):
     if not VIDEO_ID_RE.match(vid) or not token_ok(vid, token):
@@ -284,7 +329,7 @@ def download(vid, token, name):
     return send_file(
         path,
         mimetype="video/mp4",
-        as_attachment=True,
+        as_attachment=request.args.get("play") != "1",
         download_name=f"{name}.mp4",
         conditional=True,
     )
