@@ -272,6 +272,22 @@ def clean_cache(keep=None):
                 pass
 
 
+def reason(errors):
+    """A short cause the phone can show. Full errors are in the Railway log."""
+    text = " ".join(errors).lower()
+    for words, message in (
+        (("not a bot", "sign in to confirm your"), "(YouTube bot check: cookies dorkar)"),
+        (("country", "location"), "(Server er deshe ei video bondho)"),
+        (("members-only", "members on", "premium", "purchase"), "(Members/paid video)"),
+        (("confirm your age", "age-restricted"), "(Age restricted video)"),
+        (("private video",), "(Private video)"),
+        (("429", "too many requests"), "(YouTube server ke block koreche, pore try korun)"),
+    ):
+        if any(w in text for w in words):
+            return message
+    return "(Karon Railway log e dekhun)"
+
+
 def fetch_video(vid):
     """Download the 360p file into the cache (once) and return its path."""
     os.makedirs(CACHE_DIR, exist_ok=True)
@@ -315,7 +331,7 @@ def fetch_video(vid):
                 finally:
                     shutil.rmtree(work, ignore_errors=True)
         app.logger.error("download failed for %s: %s", vid, errors)
-        raise DownloadError("YouTube theke video ana gelo na.")
+        raise DownloadError("YouTube theke video ana gelo na. " + reason(errors))
 
 
 # ---------------------------------------------------------------- background jobs
