@@ -3,6 +3,8 @@ YouTube 360p search and download API (yt-dlp + Flask).
 
     GET /api/search?q=<words or YouTube link>    header: X-API-Key
     GET /api/direct?q=<YouTube link or id>       header: X-API-Key
+    GET /api/prepare?q=<id>&size=orig|240|360&title=<t>   header: X-API-Key
+                                                 gets the file ready in the background
     GET /dl/<id>/<token>/<name>.mp4              signed link, valid 6 hours
                                                  add ?play=1 to play online
                                                  add ?size=240 (320x240) or ?size=360 (480x360),
@@ -49,7 +51,7 @@ YT_COOKIES = base64.b64decode(os.environ.get("YT_COOKIES_B64", "").strip())
 YT_PROXY = os.environ.get("YT_PROXY", "").strip()
 
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "ytcache")
-CACHE_SECONDS = 2 * 60 * 60
+CACHE_SECONDS = 6 * 60 * 60
 CACHE_BYTES = 800 * 1024 * 1024
 LINK_SECONDS = 6 * 60 * 60
 
@@ -255,9 +257,11 @@ def clean_cache(keep=None):
     files = []
     for name in os.listdir(CACHE_DIR):
         path = os.path.join(CACHE_DIR, name)
-        if os.path.isfile(path):
+        try:
             st = os.stat(path)
-            files.append((st.st_mtime, st.st_size, path))
+        except OSError:
+            continue
+        files.append((st.st_mtime, st.st_size, path))
     total = sum(f[1] for f in files)
     for mtime, size, path in sorted(files):
         if path != keep and (mtime < time.time() - CACHE_SECONDS or total > CACHE_BYTES):
@@ -312,6 +316,51 @@ def fetch_video(vid):
                     shutil.rmtree(work, ignore_errors=True)
         app.logger.error("download failed for %s: %s", vid, errors)
         raise DownloadError("YouTube theke video ana gelo na.")
+
+
+# ---------------------------------------------------------------- background jobs
+
+# The phone must never wait for YouTube or ffmpeg while downloading, so files
+# are made ready first and only then handed out.
+_jobs = {}  # (vid, size) -> {"error": str or None, "done": time or None}
+_jobs_lock = threading.Lock()
+
+
+def cached_path(vid, size):
+    name = f"{vid}_{size}.mp4" if size else f"{vid}.mp4"
+    return os.path.join(CACHE_DIR, name)
+
+
+def run_job(vid, size, job):
+    try:
+        if size:
+            full_screen_video(vid, size)
+        else:
+            fetch_video(vid)
+    except (Refused, DownloadError) as e:
+        job["error"] = str(e)
+    except Exception:
+        app.logger.exception("job failed for %s", vid)
+        job["error"] = "Video toiri kora gelo na."
+    finally:
+        job["done"] = time.time()
+
+
+def prepare(vid, size):
+    """Start making the file if needed. Returns (status, error)."""
+    if os.path.exists(cached_path(vid, size)):
+        return "ready", None
+    with _jobs_lock:
+        job = _jobs.get((vid, size))
+        # Show a failure for 30 seconds, after that a new request tries again.
+        if job and job["done"] and (not job["error"] or time.time() - job["done"] > 30):
+            job = None
+        if not job:
+            job = _jobs[(vid, size)] = {"error": None, "done": None}
+            threading.Thread(target=run_job, args=(vid, size, job), daemon=True).start()
+    if job["error"]:
+        return "error", job["error"]
+    return "working", None
 
 
 # ---------------------------------------------------------------- routes
@@ -387,21 +436,50 @@ def api_direct():
     return jsonify(item)
 
 
+@app.route("/api/prepare")
+def api_prepare():
+    if not API_KEY:
+        return fail("Railway te API_KEY variable set koren.", 503)
+    if not same(request.headers.get("X-API-Key", ""), API_KEY):
+        return fail("Vul API key", 401)
+    vid = request.args.get("q", "").strip()
+    if not VIDEO_ID_RE.match(vid):
+        return fail("Video id din", 400)
+    size = request.args.get("size")
+    size = size if size in SIZES else None
+    status, error = prepare(vid, size)
+    result = {"status": status, "error": error}
+    if status == "ready":
+        title = request.args.get("title", "")
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_")[:30] or vid
+        url = f"{request.url_root}dl/{vid}/{make_token(vid)}/{slug}.mp4"
+        result["url"] = url + (f"?size={size}" if size else "")
+        try:
+            result["bytes"] = os.path.getsize(cached_path(vid, size))
+        except OSError:
+            return jsonify({"status": "working", "error": None})
+    return jsonify(result)
+
+
 @app.route("/dl/<vid>/<token>/<name>.mp4")
 def download(vid, token, name):
     if not VIDEO_ID_RE.match(vid) or not token_ok(vid, token):
         return fail("Link ta purono. Abar search koren.", 403)
-    try:
-        size = request.args.get("size")
-        if size in SIZES:
-            path = full_screen_video(vid, size)
-        else:
-            size = None
-            path = fetch_video(vid)
-    except Refused as e:
-        return fail(str(e), 400)
-    except DownloadError as e:
-        return fail(str(e), 502)
+    size = request.args.get("size")
+    size = size if size in SIZES else None
+    status, error = prepare(vid, size)
+    if status == "error":
+        return fail(error, 502)
+    if status == "working":
+        # A resumed download must not get a web page glued into the video file.
+        if request.headers.get("Range"):
+            return fail("File toiri hocche.", 503)
+        return (
+            '<meta name="viewport" content="width=device-width">'
+            '<meta http-equiv="refresh" content="10">'
+            'Video toiri hocche...<br><a href="">Abar check korun</a>'
+        ), 200, {"Cache-Control": "no-store"}
+    path = cached_path(vid, size)
     # conditional=True lets the phone resume a broken download.
     return send_file(
         path,
